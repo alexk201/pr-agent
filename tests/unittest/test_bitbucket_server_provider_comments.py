@@ -158,6 +158,24 @@ def test_committable_fix_keeps_its_suggestion_block(monkeypatch, committable, ke
     assert ("```diff" in prepared["body"]) is not keeps_suggestion
 
 
+def test_unchanged_lines_are_anchored_as_context():
+    # Bitbucket attaches a comment only where the anchor's line type matches the diff.
+    provider = _provider()
+    provider._get_pr_comments_path = MagicMock(return_value="/comments")
+    patch = "@@ -10,3 +10,4 @@ class App {\n     int a;\n-    int b;\n+    int c;\n+    int d;\n     int e;\n"
+    provider.diff_files = [SimpleNamespace(filename="src/app.py", patch=patch)]
+
+    provider.publish_inline_comments([
+        {"body": "on a", "path": "src/app.py", "line": 10, "side": "RIGHT"},
+        {"body": "a to c", "path": "src/app.py", "line": 11, "start_line": 10},
+    ])
+
+    single, span = (call.kwargs["data"]["anchor"] for call in provider.bitbucket_client.post.call_args_list)
+    assert single["lineType"] == "CONTEXT"
+    assert span["lineType"] == "ADDED"
+    assert span["multilineMarker"] == {"startLine": 10, "startLineType": "CONTEXT"}
+
+
 def _finding(header):
     return {"body": "finding", "relevant_file": "src/app.py", "relevant_lines_start": 3, "relevant_lines_end": 3,
             "finding_header": header}

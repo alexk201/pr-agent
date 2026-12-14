@@ -12,7 +12,7 @@ from pr_agent.agent.request_policy import policy_metadata, policy_value
 
 from ..algo.comment_identity import comment_matches_any_identity, get_pr_review_comment_identifiers
 from ..algo.file_filter import filter_ignored
-from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
+from ..algo.git_patch_processing import RE_HUNK_HEADER, count_patch_lines, decode_if_bytes, split_diff_lines
 from ..algo.language_handler import is_valid_file
 from ..algo.suggestion_checks import get_committable_code_suggestions
 from ..algo.types import EDIT_TYPE, FilePatchInfo
@@ -641,22 +641,43 @@ class BitbucketServerProvider(GitProvider):
             relevant_file, relevant_line_in_file = comment["path"], comment["position"]
         return self._post_inline_comment(body, relevant_file, relevant_line_in_file)
 
+    def _new_file_line_types(self, relevant_file: str) -> dict[int, str]:
+        """Bitbucket's anchor line type of each new-file line the diff shows: ADDED, or CONTEXT if unchanged.
+
+        Bitbucket attaches a comment only where the line type matches the diff.
+        """
+        patch = next((file.patch for file in getattr(self, "diff_files", None) or []
+                      if (file.filename or "").strip() == relevant_file), None)
+        line_types = {}
+        line = None
+        for text in split_diff_lines(patch or ""):
+            if header := RE_HUNK_HEADER.match(text):
+                line = int(header.group(3))
+                continue
+            if line is None or text.startswith(("-", "\\")):
+                continue
+            line_types[line] = "ADDED" if text.startswith("+") else "CONTEXT"
+            line += 1
+        return line_types
+
     def _post_inline_comment(self, body: str, relevant_file: str, from_line: int, to_line: int = None,
                              severity: str = "NORMAL") -> bool:
         # Bitbucket Data Center anchors a span on its last line with a multiline marker, so a ```suggestion
         # block in it replaces the whole range. Anything that is not a real span is posted on a single line.
         body = self.limit_output_characters(body, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
+        line_types = self._new_file_line_types(relevant_file)
         anchor = {
             "diffType": "EFFECTIVE",
             "path": relevant_file,
-            "lineType": "ADDED",
+            "lineType": line_types.get(from_line, "ADDED"),
             "line": from_line,
             "fileType": "TO"
         }
         is_multiline = isinstance(to_line, int) and to_line > from_line
         if is_multiline:
             anchor["line"] = to_line
-            anchor["multilineMarker"] = {"startLine": from_line, "startLineType": "ADDED"}
+            anchor["lineType"] = line_types.get(to_line, "ADDED")
+            anchor["multilineMarker"] = {"startLine": from_line, "startLineType": line_types.get(from_line, "ADDED")}
             anchor["multilineSpan"] = {"dstSpanStart": from_line, "dstSpanEnd": to_line}
             location = f"lines {from_line}-{to_line}"
         else:
