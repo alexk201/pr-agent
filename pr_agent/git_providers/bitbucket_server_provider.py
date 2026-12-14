@@ -1,3 +1,4 @@
+import datetime
 import difflib
 import subprocess
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from requests.exceptions import HTTPError
 
 from pr_agent.agent.request_policy import policy_metadata, policy_value
 
+from ..algo.comment_identity import comment_matches_any_identity, get_pr_review_comment_identifiers
 from ..algo.file_filter import filter_ignored
 from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
 from ..algo.language_handler import is_valid_file
@@ -17,7 +19,7 @@ from ..algo.types import EDIT_TYPE, FilePatchInfo
 from ..algo.utils import find_line_number_of_relevant_line_in_file, load_large_diff, replace_suggestion_blocks
 from ..config_loader import get_settings, get_verbosity_level
 from ..log import get_logger
-from .git_provider import GitProvider, cache_languages, get_git_ssl_env
+from .git_provider import GitProvider, IncrementalPR, cache_languages, get_git_ssl_env
 
 # Official Bitbucket Server API: Comment.getText() is
 # @RequiredString(size=32768) — "the raw text of the comment (limited to 32k)".
@@ -182,6 +184,96 @@ class BitbucketServerProvider(GitProvider):
     def get_pr_id(self):
         return self.pr_num
 
+    def get_incremental_commits(self, incremental: IncrementalPR | None = None) -> None:
+        """/review -i: the commits pushed since pr-agent's last review comment, and the files they changed.
+
+        Without a previous review, or when no commit predates it (e.g. after a rebase), the whole PR is reviewed.
+        """
+        self.incremental = incremental if incremental is not None else IncrementalPR(False)
+        self.diff_files = None
+        self.unreviewed_files_map = None
+        self.previous_review = None
+        if not self.incremental.is_incremental:
+            return
+        try:
+            self._get_incremental_commits()
+        except Exception as e:
+            get_logger().warning(f"Failed to set up an incremental review, reviewing the whole PR: {e}")
+            self.unreviewed_files_map = None
+            self.incremental.is_incremental = False
+
+    def _get_incremental_commits(self):
+        self.previous_review = self._get_previous_review()
+        if self.previous_review is None:
+            get_logger().info("No previous review found, will review the entire PR")
+            self.incremental.is_incremental = False
+            return
+
+        # Bitbucket lists the commits newest first; a commit is new when it was committed after the review.
+        commits = [self._as_pr_commit(commit) for commit in self.bitbucket_client.get_pull_requests_commits(
+            self.workspace_slug, self.repo_slug, self.pr_num)]
+        new_commits = []
+        for commit in commits:
+            if commit.commit.committer.date <= self.previous_review.created_at:
+                self.incremental.last_seen_commit = commit
+                break
+            new_commits.append(commit)
+        self.incremental.commits_range = new_commits[::-1]
+        if self.incremental.commits_range:
+            self.incremental.first_new_commit = self.incremental.commits_range[0]
+        if self.incremental.last_seen_commit is None:
+            get_logger().info("No commit predates the previous review, will review the entire PR")
+            self.incremental.is_incremental = False
+            return
+
+        self.unreviewed_files_map = {}
+        if not self.incremental.commits_range:
+            return
+        for change in self._get_compare_changes(self.pr.fromRef['latestCommit'],
+                                                self.incremental.last_seen_commit_sha):
+            path = (change.get('path') or {}).get('toString')
+            if path:
+                self.unreviewed_files_map[path] = change
+
+    def _get_previous_review(self) -> SimpleNamespace | None:
+        """The newest review comment of pr-agent, with the time it was last updated."""
+        identifiers = get_pr_review_comment_identifiers(full=True, incremental=True)
+        reviews = [comment for comment in self.get_issue_comments()
+                   if comment_matches_any_identity(comment.body, identifiers) and comment.updated_millis]
+        if not reviews:
+            return None
+        latest = max(reviews, key=lambda comment: comment.updated_millis)
+        return SimpleNamespace(id=latest.id, created_at=_from_epoch_millis(latest.updated_millis),
+                               html_url=self.get_comment_url(latest))
+
+    def _as_pr_commit(self, commit: dict) -> SimpleNamespace:
+        """A Bitbucket commit in the shape the reviewer reads: sha, commit.author.date, commit.message."""
+        committed = _from_epoch_millis(commit.get("committerTimestamp") or commit.get("authorTimestamp") or 0)
+        authored = _from_epoch_millis(commit.get("authorTimestamp") or commit.get("committerTimestamp") or 0)
+        return SimpleNamespace(
+            sha=commit["id"],
+            commit=SimpleNamespace(
+                message=commit.get("message") or "",
+                author=SimpleNamespace(date=authored),
+                committer=SimpleNamespace(date=committed),
+            ),
+            parents=[SimpleNamespace(sha=parent.get("id")) for parent in commit.get("parents") or []],
+            html_url=f"{self._get_repo_web_url()}/commits/{commit['id']}",
+        )
+
+    def _get_compare_changes(self, from_sha: str, to_sha: str) -> list[dict]:
+        """The files that differ between two commits."""
+        path = f"rest/api/latest/projects/{self.workspace_slug}/repos/{self.repo_slug}/compare/changes"
+        changes = []
+        start = 0
+        while True:
+            page = self.bitbucket_client.get(path, params={"from": from_sha, "to": to_sha, "start": start,
+                                                           "limit": 1000})
+            changes.extend(page.get("values") or [])
+            if page.get("isLastPage", True) or page.get("nextPageStart") is None:
+                return changes
+            start = page["nextPageStart"]
+
     def _prepare_code_suggestion(self, suggestion: dict) -> dict | None:
         body = suggestion["body"]
         original_suggestion = suggestion.get('original_suggestion', None)  # needed for diff code
@@ -332,7 +424,14 @@ class BitbucketServerProvider(GitProvider):
                 continue
             retained_changes.append(change)
 
-        if any(change['type'] != 'ADD' for change in retained_changes):
+        incremental_changes = getattr(self, "unreviewed_files_map", None)
+        if getattr(getattr(self, "incremental", None), "is_incremental", False) and incremental_changes is not None:
+            # /review -i: only the files changed since the last reviewed commit, diffed against that commit.
+            # Keeping only paths the PR itself changes drops files a merge of the target branch brought in.
+            retained_changes = [incremental_changes[change['path']['toString']] for change in retained_changes
+                                if change['path']['toString'] in incremental_changes]
+            base_sha = self.incremental.last_seen_commit_sha
+        elif any(change['type'] != 'ADD' for change in retained_changes):
             # if Bitbucket api version is >= 8.16 then use the merge-base api for 2-way diff calculation
             if self.bitbucket_api_version is not None and self.bitbucket_api_version >= parse_version("8.16"):
                 try:
@@ -675,6 +774,7 @@ class BitbucketServerProvider(GitProvider):
                 id=comment_id,
                 version=version,
                 user=SimpleNamespace(login=author.get("name") or author.get("slug") or ""),
+                updated_millis=max(comment.get("updatedDate") or 0, comment.get("createdDate") or 0),
             ))
         return sorted(comments, key=lambda comment: comment.id)
 
@@ -888,3 +988,8 @@ class BitbucketServerProvider(GitProvider):
         subprocess.run(cli_args, env=ssl_env, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=operation_timeout_in_seconds)
+
+
+def _from_epoch_millis(value) -> datetime.datetime:
+    """Bitbucket's epoch milliseconds as a naive UTC datetime, the form the reviewer compares."""
+    return datetime.datetime.fromtimestamp(int(value) / 1000, datetime.UTC).replace(tzinfo=None)
