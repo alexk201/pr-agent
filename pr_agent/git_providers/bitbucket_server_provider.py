@@ -205,6 +205,7 @@ class BitbucketServerProvider(GitProvider):
         body = suggestion["body"]
         relevant_lines_start = suggestion["relevant_lines_start"]
         relevant_lines_end = suggestion["relevant_lines_end"]
+        severity = self._finding_severity(suggestion)
         if relevant_lines_end > relevant_lines_start:
             return {
                 "body": body,
@@ -212,13 +213,29 @@ class BitbucketServerProvider(GitProvider):
                 "line": relevant_lines_end,
                 "start_line": relevant_lines_start,
                 "start_side": "RIGHT",
+                "severity": severity,
             }
         return {
             "body": body,
             "path": suggestion["relevant_file"],
             "line": relevant_lines_start,
             "side": "RIGHT",
+            "severity": severity,
         }
+
+    @staticmethod
+    def _finding_severity(suggestion: dict) -> str:
+        # A BLOCKER comment is a task: with the merge check "No unresolved tasks" it blocks the merge.
+        settings = get_settings()
+        if "finding_header" not in suggestion or not settings.get("BITBUCKET_SERVER.FINDINGS_AS_TASKS", False):
+            return "NORMAL"
+        non_blocking = settings.get("BITBUCKET_SERVER.NON_BLOCKING_FINDING_HEADERS", []) or []
+        if isinstance(non_blocking, str):
+            non_blocking = [non_blocking]
+        header_words = str(suggestion["finding_header"]).split(maxsplit=1)
+        if header_words and header_words[0].casefold() in {str(word).strip().casefold() for word in non_blocking}:
+            return "NORMAL"
+        return "BLOCKER"
 
     def _log_invalid_code_suggestion(self, message: str) -> None:
         get_logger().warning(message)
@@ -525,7 +542,8 @@ class BitbucketServerProvider(GitProvider):
             relevant_file, relevant_line_in_file = comment["path"], comment["position"]
         return self._post_inline_comment(body, relevant_file, relevant_line_in_file)
 
-    def _post_inline_comment(self, body: str, relevant_file: str, from_line: int, to_line: int = None) -> bool:
+    def _post_inline_comment(self, body: str, relevant_file: str, from_line: int, to_line: int = None,
+                             severity: str = "NORMAL") -> bool:
         # Bitbucket Data Center anchors a span on its last line with a multiline marker, so a ```suggestion
         # block in it replaces the whole range. Anything that is not a real span is posted on a single line.
         body = self.limit_output_characters(body, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
@@ -546,7 +564,7 @@ class BitbucketServerProvider(GitProvider):
             location = f"line {from_line}"
         payload = {
             "text": body,
-            "severity": "NORMAL",
+            "severity": severity,
             "anchor": anchor,
         }
 
@@ -558,7 +576,8 @@ class BitbucketServerProvider(GitProvider):
                 # "Apply suggestion" would replace only that line, so show the fix as a plain code block.
                 get_logger().info(f"Bitbucket rejected a multi-line comment on '{relevant_file}', "
                                   f"posting it on line {from_line} instead")
-                return self._post_inline_comment(body.replace("```suggestion", "```"), relevant_file, from_line)
+                return self._post_inline_comment(body.replace("```suggestion", "```"), relevant_file, from_line,
+                                                 severity=severity)
             get_logger().error(
                 f"Failed to publish inline comment to '{relevant_file}' at {location}, error: {e}"
             )
@@ -597,10 +616,12 @@ class BitbucketServerProvider(GitProvider):
                 continue
 
             publishable_count += 1
-            if to_line is None:
+            severity = comment.get('severity', "NORMAL")
+            if to_line is None and severity == "NORMAL":
                 published = self.publish_inline_comment(comment['body'], comment['path'], from_line)
             else:
-                published = self._post_inline_comment(comment['body'], comment['path'], from_line, to_line)
+                published = self._post_inline_comment(comment['body'], comment['path'], from_line, to_line,
+                                                      severity)
             if published:
                 published_count += 1
 

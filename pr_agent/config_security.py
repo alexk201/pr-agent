@@ -51,6 +51,9 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     # so the reviewed repository must not choose it.
     "azure_devops_server": frozenset({"agent_identity"}),
     "bitbucket": frozenset({"auth_type"}),
+    # findings_as_tasks and non_blocking_finding_headers decide which findings block the merge, so the
+    # reviewed repository must not switch off its own merge gate.
+    "bitbucket_server": frozenset({"findings_as_tasks", "non_blocking_finding_headers"}),
     "databricks": frozenset({"api_base"}),
     "gerrit": frozenset({"command_timeout_seconds", "webhook_password", "webhook_username"}),
     "gitea": frozenset({"skip_ssl_verification", "ssl_ca_cert"}),

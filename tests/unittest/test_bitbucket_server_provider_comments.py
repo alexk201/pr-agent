@@ -158,6 +158,60 @@ def test_committable_fix_keeps_its_suggestion_block(monkeypatch, committable, ke
     assert ("```diff" in prepared["body"]) is not keeps_suggestion
 
 
+def _finding(header):
+    return {"body": "finding", "relevant_file": "src/app.py", "relevant_lines_start": 3, "relevant_lines_end": 3,
+            "finding_header": header}
+
+
+@pytest.fixture
+def tasks(monkeypatch):
+    monkeypatch.setitem(get_settings().bitbucket_server, "findings_as_tasks", True)
+    monkeypatch.setitem(get_settings().bitbucket_server, "non_blocking_finding_headers", ["Hint", "Spelling"])
+
+
+@pytest.mark.parametrize("header, severity", [
+    ("SEC-6", "BLOCKER"),
+    ("bug", "BLOCKER"),
+    ("", "BLOCKER"),
+    ("Hint JAV-2", "NORMAL"),
+    ("spelling NAM-8", "NORMAL"),
+])
+def test_findings_become_tasks_unless_their_header_starts_with_a_non_blocking_word(tasks, header, severity):
+    assert _provider()._build_code_suggestion_payload(_finding(header))["severity"] == severity
+
+
+def test_a_single_non_blocking_word_may_be_given_as_a_string(tasks, monkeypatch):
+    monkeypatch.setitem(get_settings().bitbucket_server, "non_blocking_finding_headers", "Hint")
+
+    assert _provider()._build_code_suggestion_payload(_finding("Hint JAV-2"))["severity"] == "NORMAL"
+
+
+def test_suggestions_that_are_not_findings_never_become_tasks(tasks):
+    suggestion = _finding("SEC-6")
+    del suggestion["finding_header"]  # e.g. /add_docs
+
+    assert _provider()._build_code_suggestion_payload(suggestion)["severity"] == "NORMAL"
+
+
+def test_findings_are_normal_comments_by_default(monkeypatch):
+    monkeypatch.setitem(get_settings().bitbucket_server, "findings_as_tasks", False)
+
+    assert _provider()._build_code_suggestion_payload(_finding("SEC-6"))["severity"] == "NORMAL"
+
+
+@pytest.mark.parametrize("comment", [
+    {"body": "finding", "path": "src/app.py", "line": 3, "side": "RIGHT", "severity": "BLOCKER"},
+    {"body": "finding", "path": "src/app.py", "line": 5, "start_line": 3, "severity": "BLOCKER"},
+])
+def test_a_task_is_posted_with_severity_blocker(comment):
+    provider = _provider()
+    provider._get_pr_comments_path = MagicMock(return_value="/comments")
+
+    assert provider.publish_inline_comments([comment]) is True
+
+    assert provider.bitbucket_client.post.call_args.kwargs["data"]["severity"] == "BLOCKER"
+
+
 def _provider_from_init():
     bitbucket_client = MagicMock()
     bitbucket_client.get.return_value = {"version": "8.16"}

@@ -483,6 +483,8 @@ See [Bitbucket Server](../usage-guide/automations_and_usage.md#bitbucket-server-
 | `url` | "" | URL to the BitBucket Server instance |
 | `handle_push_trigger` | false | run push_commands when new commits are pushed to an open PR |
 | `push_commands` | [] |  |
+| `findings_as_tasks` | false | host-only; post inline review findings as tasks, which the merge check "No unresolved tasks" requires to be resolved |
+| `non_blocking_finding_headers` | [] | host-only; findings whose header starts with one of these words stay comments, e.g. ["Hint", "Spelling"] |
 
 
 ## `[jira]` {#jira}

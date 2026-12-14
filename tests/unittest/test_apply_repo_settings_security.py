@@ -659,6 +659,8 @@ def test_repo_settings_filter_provider_credentials_but_apply_safe_keys(monkeypat
         ("azure_devops", "org"),
         ("azure_devops", "pat"),
         ("azure_devops_server", "agent_identity"),
+        ("bitbucket_server", "findings_as_tasks"),
+        ("bitbucket_server", "non_blocking_finding_headers"),
         ("aws", "aws_access_key_id"),
         ("aws", "aws_region_name"),
         ("anthropic", "key"),

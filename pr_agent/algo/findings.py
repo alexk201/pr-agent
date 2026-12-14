@@ -77,6 +77,8 @@ class Finding:
             "relevant_file": self.path,
             "relevant_lines_start": self.line_start,
             "relevant_lines_end": self.line_end,
+            # Marks the comment as a review finding, so a provider can act on its kind (Bitbucket Server tasks).
+            "finding_header": self.header or "",
         }
         if fallback_to_pr_comment is not None:
             comment["fallback_to_pr_comment"] = fallback_to_pr_comment
